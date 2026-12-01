@@ -1,7 +1,7 @@
 // api/reviews.js — Review Engine: queue, send asks, track receipts, testimonial library
 // Reviews, Templates tabs → MARKETING_SHEET_ID; Leads → CRM_SHEET_ID
-const { getSheetsClient } = require("../lib/sheets");
-const { loadMarketingRecipient, serializeMarketingSend } = require("../lib/marketingCommunication");
+const { getSheetsClient, colToLetter } = require("../lib/sheets");
+const { loadMarketingRecipient, serializeMarketingSend, normalizeStatus, reviewLedgerEligibility, reviewEligibility } = require("../lib/marketingCommunication");
 const { sendSms } = require("../lib/staff");
 const { getConfig } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
@@ -90,25 +90,13 @@ async function updateClientField(sheets, spreadsheetId, leadId, updates) {
   if (rows.length < 2) return false;
   const headers = rows[0].map(h => String(h || "").trim());
 
-  const findId = (row) => {
-    const idIdx = headers.indexOf("id");
-    const leadIdIdx = headers.indexOf("lead_id");
-    const rawId = String(row[idIdx] || "").trim();
-    const rawLid = String(row[leadIdIdx] || "").trim();
-    return rawId === leadId || rawLid === leadId;
-  };
-
-  let rowIndex = -1;
-  for (let i = 1; i < rows.length; i++) {
-    if (findId(rows[i])) { rowIndex = i; break; }
-  }
-  if (rowIndex === -1) return false;
-
-  const sheetRowNum = rowIndex + 1;
-  const colLetter = c => {
-    if (c < 26) return String.fromCharCode(65 + c);
-    return String.fromCharCode(64 + Math.floor(c / 26)) + String.fromCharCode(65 + (c % 26));
-  };
+  const idIdx = headers.indexOf("id");
+  const aliasIdx = headers.indexOf("lead_id");
+  const exact = rows.slice(1).map((row,i)=>({row,number:i+2})).filter(entry => idIdx >= 0 && String(entry.row[idIdx] || "").trim() === leadId);
+  const matches = exact.length ? exact : rows.slice(1).map((row,i)=>({row,number:i+2})).filter(entry => aliasIdx >= 0 && String(entry.row[aliasIdx] || "").trim() === leadId);
+  if (matches.length !== 1) return false;
+  const sheetRowNum = matches[0].number;
+  const colLetter = colToLetter;
 
   const batchData = [];
   for (const [field, value] of Object.entries(updates)) {
@@ -164,9 +152,11 @@ async function handleGetReviews(req, res) {
     const lidIdx   = headers.indexOf("lead_id");
     const nameIdx  = headers.indexOf("name");
     const phoneIdx = headers.indexOf("phone");
-    const statIdx  = headers.indexOf("status_code");
+    const statIdx  = headers.indexOf("status") >= 0 ? headers.indexOf("status") : headers.indexOf("status_code");
+    const leadValues = [headers, ...rows];
+    const reviewValues = [reviewsData.headers, ...reviewsData.rows];
     const smsIdx   = headers.indexOf("sms_opt_in");
-    const jobIdx   = headers.indexOf("job_description");
+    const jobIdx   = headers.indexOf("job_type") >= 0 ? headers.indexOf("job_type") : headers.indexOf("job_description");
     const actIdx   = headers.indexOf("last_activity_at");
     const revStatIdx = headers.indexOf("review_status");
     const revAskIdx  = headers.indexOf("review_ask_sent_at");
@@ -180,16 +170,15 @@ async function handleGetReviews(req, res) {
     const queue = [], pending = [], received = [], response_due = [];
 
     for (const row of rows) {
-      const status = norm(String(row[statIdx] || ""));
+      const status = normalizeStatus(row[statIdx]);
       if (!COMPLETE_STATUSES.includes(status)) continue;
 
       const rawId  = String(row[idIdx] || "").trim();
       const leadId = String(row[lidIdx] || "").trim() || rawId;
       if (!leadId) continue;
 
-      const reviewStatus = String(row[revStatIdx] || "").trim();
-      const complaintFlag = (reviewByLead[leadId] || {}).complaint_flag || "";
-      if (norm(complaintFlag) === "true") continue;
+      const reviewStatus = norm(row[revStatIdx]);
+      const reviewRecord = reviewByLead[leadId] || reviewByLead[rawId] || null;
 
       const name   = String(row[nameIdx] || "").trim() || "Unknown";
       const phone  = String(row[phoneIdx] || "").trim();
@@ -227,25 +216,27 @@ async function handleGetReviews(req, res) {
         sms_opt_in: smsOpt,
         has_phone: !!phone,
         has_sms_opt_in: hasSmsOptIn,
-        review: reviewByLead[leadId] || null,
+        review: reviewRecord,
       };
 
       if (!reviewStatus || reviewStatus === "none") {
         // Queue only includes sms_opt_in + has phone (can actually receive the text)
-        if (hasSmsOptIn && phone) {
+        if (reviewEligibility(leadValues, reviewValues, leadId, "review_ask").ok) {
           queue.push(entry);
         }
       } else if (reviewStatus === "asked") {
         const daysSinceAsk = daysSince(askSentAt);
         entry.days_since_ask = daysSinceAsk;
-        entry.reminder_eligible = daysSinceAsk >= 2;
+        const eligibility = reviewEligibility(leadValues, reviewValues, leadId, "review_reminder");
+        entry.reminder_eligible = eligibility.ok;
+        entry.reminder_block_reason = eligibility.ok ? "" : eligibility.error;
         pending.push(entry);
       } else if (reviewStatus === "reminded") {
         const daysSinceAsk = daysSince(remSentAt);
         entry.days_since_reminder = daysSinceAsk;
         pending.push(entry);
       } else if (reviewStatus === "received") {
-        const rev = reviewByLead[leadId] || {};
+        const rev = reviewRecord || {};
         entry.review_text  = rev.review_text || "";
         entry.star_rating  = rev.star_rating || "";
         entry.service_tag  = rev.service_tag || "";
@@ -286,17 +277,9 @@ async function handleSendAsk(req, res) {
     const phone = recipient.phone;
     const reviews = await sheets.spreadsheets.values.get({ spreadsheetId: mktId, range: "Reviews!A:T" });
     const values = reviews.data.values || [];
-    const reviewHeaders = (values[0] || []).map(h => String(h || "").trim());
-    const reviewLeadIndex = reviewHeaders.indexOf("lead_id");
-    const complaintIndex = reviewHeaders.indexOf("complaint_flag");
-    if (reviewLeadIndex < 0 || complaintIndex < 0) return json(res, 409, { ok: false, sms_sent: false, error: "Review tracking fields are missing" });
-    const relatedReviews = values.slice(1).map((row, i) => ({row, number: i + 2})).filter(entry => [String(lead_id), recipient.lead.id, recipient.lead.lead_id].filter(Boolean).includes(String(entry.row[reviewLeadIndex] || "").trim()));
-    const askIndex = reviewHeaders.indexOf("ask_sent_at");
-    const reminderIndex = reviewHeaders.indexOf("reminder_sent_at");
-    const receivedIndex = reviewHeaders.indexOf("review_received_at");
-    if ([askIndex, reminderIndex, receivedIndex].some(i => i < 0)) return json(res, 409, { ok: false, sms_sent: false, error: "Review history fields are missing" });
-    if (relatedReviews.some(entry => ["true", "yes", "1"].includes(norm(entry.row[complaintIndex])))) return json(res, 409, { ok: false, sms_sent: false, error: "Review requires manual assessment" });
-    if (relatedReviews.length) return json(res, 409, { ok: false, sms_sent: false, error: "A review record already exists for this job; reconcile it before sending" });
+    const ledger = reviewLedgerEligibility(values, recipient.lead, "review_ask");
+    if (!ledger.ok) return json(res, ledger.status, { ok: false, sms_sent: false, error: ledger.error });
+    const { headers: reviewHeaders, related: relatedReviews, reminderIndex } = ledger;
     const config = await getConfig();
 
     const reviewUrl = config.google_review_url || "https://g.page/r/vickeryelectric/review";
@@ -367,17 +350,9 @@ async function handleSendReminder(req, res) {
     const phone = recipient.phone;
     const reviews = await sheets.spreadsheets.values.get({ spreadsheetId: mktId, range: "Reviews!A:T" });
     const values = reviews.data.values || [];
-    const reviewHeaders = (values[0] || []).map(h => String(h || "").trim());
-    const reviewLeadIndex = reviewHeaders.indexOf("lead_id");
-    const complaintIndex = reviewHeaders.indexOf("complaint_flag");
-    if (reviewLeadIndex < 0 || complaintIndex < 0) return json(res, 409, { ok: false, sms_sent: false, error: "Review tracking fields are missing" });
-    const relatedReviews = values.slice(1).map((row, i) => ({row, number: i + 2})).filter(entry => [String(lead_id), recipient.lead.id, recipient.lead.lead_id].filter(Boolean).includes(String(entry.row[reviewLeadIndex] || "").trim()));
-    const askIndex = reviewHeaders.indexOf("ask_sent_at");
-    const reminderIndex = reviewHeaders.indexOf("reminder_sent_at");
-    const receivedIndex = reviewHeaders.indexOf("review_received_at");
-    if ([askIndex, reminderIndex, receivedIndex].some(i => i < 0)) return json(res, 409, { ok: false, sms_sent: false, error: "Review history fields are missing" });
-    if (relatedReviews.some(entry => ["true", "yes", "1"].includes(norm(entry.row[complaintIndex])))) return json(res, 409, { ok: false, sms_sent: false, error: "Review requires manual assessment" });
-    if (relatedReviews.length !== 1 || !relatedReviews[0].row[askIndex] || relatedReviews[0].row[reminderIndex] || relatedReviews[0].row[receivedIndex]) return json(res, 409, { ok: false, sms_sent: false, error: "Review ledger does not permit a reminder" });
+    const ledger = reviewLedgerEligibility(values, recipient.lead, "review_reminder");
+    if (!ledger.ok) return json(res, ledger.status, { ok: false, sms_sent: false, error: ledger.error });
+    const { headers: reviewHeaders, related: relatedReviews, reminderIndex } = ledger;
     const config = await getConfig();
 
     const reviewUrl = config.google_review_url || "https://g.page/r/vickeryelectric/review";
@@ -386,7 +361,7 @@ async function handleSendReminder(req, res) {
     const firstName = firstN(name);
     let smsBody = template
       ? renderTemplate(template.body, { first_name: firstName, service: job_type || "service", review_link: reviewUrl, city: city || "" })
-      : `Hi ${firstName}, just a quick follow-up on your ${job_type || "recent electrical work"} with Vickery Electric — if you had a great experience, we'd love a Google review: ${reviewUrl} — Cody at Vickery Electric`;
+      : `Hi ${firstName}, just a quick follow-up on your ${job_type || "recent electrical work"} with Vickery Electric — we'd appreciate your honest feedback in a Google review: ${reviewUrl} — Cody at Vickery Electric`;
 
     if (body.dry_run === true) return json(res, 200, { ok: true, sms_sent: false, dry_run: true, message_body: smsBody });
     const smsSent = await sendSms(phone, smsBody);
