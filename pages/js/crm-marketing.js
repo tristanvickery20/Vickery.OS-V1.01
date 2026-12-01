@@ -205,7 +205,7 @@ window.Mkt = (function () {
     const el = document.getElementById("queueList");
     if (!el) return;
     if (!queue.length) {
-      el.innerHTML = `<div class="empty-state">No eligible jobs in the queue — great work! (Requires SMS opt-in + phone number on the lead.)</div>`;
+      el.innerHTML = `<div class="empty-state">No eligible jobs in the queue. Requires valid phone, both SMS permissions and eligible review history.</div>`;
       return;
     }
     el.innerHTML = queue.map(r => {
@@ -248,7 +248,7 @@ window.Mkt = (function () {
             ${isAsked && r.reminder_eligible
               ? `<button class="rev-btn rev-btn-remind" data-lead-id="${esc(r.lead_id)}" data-action="remind">Send Reminder</button>`
               : isAsked
-                ? `<span style="font-size:11px;color:hsl(220 15% 45%);">Wait ${2 - (r.days_since_ask || 0)}d for reminder</span>`
+                ? `<span style="font-size:11px;color:hsl(220 15% 45%);">${esc(r.reminder_block_reason || "Reminder not eligible")}</span>`
                 : ""}
             <button class="rev-btn rev-btn-log" data-lead-id="${esc(r.lead_id)}" data-action="toggle-log" style="font-size:11px;padding:5px 10px;">Log Review Received</button>
           </div>
@@ -482,7 +482,7 @@ window.Mkt = (function () {
             <div class="bucket-row">
               <div class="bucket-row-name">${esc(r.name)}${scoreBadge}</div>
               <div class="bucket-row-meta">${esc(r.job_type || "—")} &bull; ${daysBadge(r.days_stale)} &bull; ${r.estimated_value > 0 ? fmt$(r.estimated_value) : "—"}</div>
-              <button class="bucket-send-btn" data-lead-id="${esc(r.lead_id)}" data-action="send-followup">Send Text</button>
+              <button class="bucket-send-btn" data-lead-id="${esc(r.lead_id)}" data-action="send-followup" ${r.sms_eligible === false ? "disabled" : ""} title="${esc(r.sms_block_reason || "")}">${r.sms_eligible === false ? "Not eligible" : "Send Text"}</button>
             </div>`;
           }).join("");
       return `
@@ -544,7 +544,7 @@ window.Mkt = (function () {
     { key: "reactivation_ready", icon: "↻",  title: "Reactivation Ready",  desc: "No job in 6+ months" },
     { key: "repeat_customers",   icon: "◆",  title: "Repeat Customers",     desc: "2 or more completed jobs" },
     { key: "high_value",         icon: "$",  title: "High Value Leads",     desc: "At or above your configured value threshold" },
-    { key: "no_sms_opt_in",      icon: "○",  title: "No SMS Opt-in",        desc: "Completed jobs we can't text — consider calling" },
+    { key: "no_sms_opt_in",      icon: "○",  title: "No SMS Opt-in",        desc: "Completed jobs without verified SMS permission" },
   ];
 
   function renderSegments(segments) {
@@ -565,10 +565,10 @@ window.Mkt = (function () {
 
             const phone = esc(r.phone || "");
             const lid   = esc(r.lead_id || "");
-            const sendAction = ["needs_review_ask", "stale_quote", "reactivation_ready", "repeat_customers"].includes(def.key)
+            const sendAction = (def.key === "needs_review_ask" || (def.key === "stale_quote" && r.sms_eligible === true))
               ? `<button class="seg-qa-btn" data-lead-id="${lid}" data-name="${esc(r.name)}" data-phone="${phone}" data-seg="${def.key}" data-action="seg-send">Send</button>`
               : "";
-            const callBtn  = phone ? `<a class="seg-qa-btn seg-qa-call" href="tel:${phone}" title="Call ${esc(r.name)}">Call</a>` : "";
+            const callBtn  = phone && def.key !== "no_sms_opt_in" ? `<a class="seg-qa-btn seg-qa-call" href="tel:${phone}" title="Call ${esc(r.name)}">Call</a>` : "";
             const viewBtn  = lid  ? `<a class="seg-qa-btn seg-qa-view" href="/crm/lead/${lid}">View</a>` : "";
 
             const segScore = r.lead_quality_score || "";
