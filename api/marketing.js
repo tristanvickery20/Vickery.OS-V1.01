@@ -197,9 +197,6 @@ async function handleGetOverview(req, res) {
     const repeatPhones = Object.values(phoneCounts).filter(c => c >= 2).length;
     const repeatRate = uniquePhones > 0 ? Math.round((repeatPhones / uniquePhones) * 100) : 0;
 
-    // Bookings count (cross-check)
-    const bookingsCount = (bookingsData.rows || []).filter(r => r && r.length && String(r[0] || "").trim()).length;
-
     // Build source breakdown table
     const allSources = [...new Set([...Object.keys(sourceLeads), ...Object.keys(sourceBooked)])];
     const sourceBreakdown = allSources.map(src => ({
