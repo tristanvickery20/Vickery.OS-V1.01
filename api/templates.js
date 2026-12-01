@@ -16,7 +16,7 @@ const SEED_TEMPLATES = [
     name: "Review Reminder",
     channel: "SMS",
     category: "review_reminder",
-    body: "Hi {first_name}, just a friendly follow-up — if you enjoyed your experience with Vickery Electric, we'd really appreciate a quick Google review: {review_link} No pressure, and thank you! — Cody",
+    body: "Hi {first_name}, just a friendly follow-up — we'd really appreciate your honest feedback in a Google review: {review_link} No pressure, and thank you! — Cody",
     active: "true",
   },
   {
