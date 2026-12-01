@@ -260,10 +260,10 @@ async function handleGetReviews(req, res) {
 }
 
 // POST /api/reviews/ask — send review ask SMS
-async function handleSendAsk(req, res) {
+async function handleSendAsk(req, res, internalBody) {
   let accepted = false, recipientPhone = "";
   try {
-    const body = await readBody(req);
+    const body = internalBody || await readBody(req);
     const { lead_id } = body;
     if (!lead_id) return json(res, 400, { ok: false, error: "lead_id required" });
 
@@ -275,6 +275,7 @@ async function handleSendAsk(req, res) {
     if (!recipient.ok) return json(res, recipient.status, { ok: false, sms_sent: false, error: recipient.error });
     const { name, job_type, city } = recipient.lead;
     const phone = recipient.phone;
+    if (internalBody && internalBody.expectedPhone !== phone) return json(res, 409, {ok:false,sent:false,sms_sent:false,error:"Stored recipient changed; review booking before sending"});
     recipientPhone = phone;
     const reviews = await sheets.spreadsheets.values.get({ spreadsheetId: mktId, range: "Reviews!A:T" });
     const values = reviews.data.values || [];
@@ -332,7 +333,7 @@ async function handleSendAsk(req, res) {
     });
 
     if (!recorded) throw new Error("Lead review state was not recorded");
-    json(res, 200, { ok: true, sms_sent: smsSent, review_id: reviewId });
+    json(res, 200, { ok: true, sms_sent: smsSent, ...(internalBody ? {sent:smsSent} : {}), review_id: reviewId });
   } catch (err) {
     if (accepted) markMarketingUncertain(recipientPhone);
     json(res, 500, { ok: false, sms_sent: accepted, requires_review: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process review SMS" });
