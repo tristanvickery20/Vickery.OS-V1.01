@@ -1,7 +1,7 @@
 // api/reviews.js — Review Engine: queue, send asks, track receipts, testimonial library
 // Reviews, Templates tabs → MARKETING_SHEET_ID; Leads → CRM_SHEET_ID
 const { getSheetsClient, colToLetter } = require("../lib/sheets");
-const { loadMarketingRecipient, serializeMarketingSend, normalizeStatus, reviewLedgerEligibility, reviewEligibility, markMarketingUncertain } = require("../lib/marketingCommunication");
+const { loadMarketingRecipient, serializeMarketingSend, normalizeStatus, reviewLedgerEligibility, reviewEligibility, markMarketingUncertain, prepareLeadData, prepareReviewData } = require("../lib/marketingCommunication");
 const { sendSmsDetailed } = require("../lib/sms");
 const { getConfig } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
@@ -76,7 +76,7 @@ async function getActiveTemplate(sheets, _unused, category) {
     const headers = rows[0].map(h => String(h || "").trim());
     for (let i = 1; i < rows.length; i++) {
       const t = toObj(headers, rows[i]);
-      if (t.category === category && norm(t.active) === "true") return t;
+      if (t.category === category && norm(t.active) === "true" && norm(t.channel) === "sms" && t.body) return t;
     }
     return null;
   } catch { return null; }
@@ -153,8 +153,8 @@ async function handleGetReviews(req, res) {
     const nameIdx  = headers.indexOf("name");
     const phoneIdx = headers.indexOf("phone");
     const statIdx  = headers.indexOf("status") >= 0 ? headers.indexOf("status") : headers.indexOf("status_code");
-    const leadValues = [headers, ...rows];
-    const reviewValues = [reviewsData.headers, ...reviewsData.rows];
+    const leadValues = prepareLeadData([headers, ...rows]);
+    const reviewValues = prepareReviewData([reviewsData.headers, ...reviewsData.rows]);
     const smsIdx   = headers.indexOf("sms_opt_in");
     const jobIdx   = headers.indexOf("job_type") >= 0 ? headers.indexOf("job_type") : headers.indexOf("job_description");
     const actIdx   = headers.indexOf("last_activity_at");
@@ -170,7 +170,7 @@ async function handleGetReviews(req, res) {
     const queue = [], pending = [], received = [], response_due = [];
 
     for (const row of rows) {
-      const status = normalizeStatus(row[statIdx]);
+      const status = normalizeStatus(row[statIdx] || row[headers.indexOf("status_code")]);
       if (!COMPLETE_STATUSES.includes(status)) continue;
 
       const rawId  = String(row[idIdx] || "").trim();
