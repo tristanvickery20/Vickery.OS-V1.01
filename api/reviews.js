@@ -1,8 +1,8 @@
 // api/reviews.js — Review Engine: queue, send asks, track receipts, testimonial library
 // Reviews, Templates tabs → MARKETING_SHEET_ID; Leads → CRM_SHEET_ID
 const { getSheetsClient, colToLetter } = require("../lib/sheets");
-const { loadMarketingRecipient, serializeMarketingSend, normalizeStatus, reviewLedgerEligibility, reviewEligibility } = require("../lib/marketingCommunication");
-const { sendSms } = require("../lib/staff");
+const { loadMarketingRecipient, serializeMarketingSend, normalizeStatus, reviewLedgerEligibility, reviewEligibility, markMarketingUncertain } = require("../lib/marketingCommunication");
+const { sendSmsDetailed } = require("../lib/sms");
 const { getConfig } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
 
@@ -261,7 +261,7 @@ async function handleGetReviews(req, res) {
 
 // POST /api/reviews/ask — send review ask SMS
 async function handleSendAsk(req, res) {
-  let accepted = false;
+  let accepted = false, recipientPhone = "";
   try {
     const body = await readBody(req);
     const { lead_id } = body;
@@ -275,6 +275,7 @@ async function handleSendAsk(req, res) {
     if (!recipient.ok) return json(res, recipient.status, { ok: false, sms_sent: false, error: recipient.error });
     const { name, job_type, city } = recipient.lead;
     const phone = recipient.phone;
+    recipientPhone = phone;
     const reviews = await sheets.spreadsheets.values.get({ spreadsheetId: mktId, range: "Reviews!A:T" });
     const values = reviews.data.values || [];
     const ledger = reviewLedgerEligibility(values, recipient.lead, "review_ask");
@@ -292,8 +293,13 @@ async function handleSendAsk(req, res) {
       : `Hi ${firstName}, thanks for choosing Vickery Electric for ${service}! A quick Google review means the world to us: ${reviewUrl} — Cody at Vickery Electric`;
 
     if (body.dry_run === true) return json(res, 200, { ok: true, sms_sent: false, dry_run: true, message_body: smsBody });
-    const smsSent = await sendSms(phone, smsBody);
-    if (!smsSent) return json(res, 502, { ok: false, sms_sent: false, error: "SMS provider did not confirm acceptance; no review status updated" });
+    const outcome = await sendSmsDetailed(phone, smsBody);
+    if (outcome.status !== "accepted") {
+      const uncertain = outcome.status === "unknown";
+      if (uncertain) markMarketingUncertain(recipientPhone);
+      return json(res, 502, {ok:false,sms_sent:false,requires_review:uncertain,error:outcome.reason});
+    }
+    const smsSent = true;
 
     accepted = true;
     const now = nowIso();
@@ -328,13 +334,14 @@ async function handleSendAsk(req, res) {
     if (!recorded) throw new Error("Lead review state was not recorded");
     json(res, 200, { ok: true, sms_sent: smsSent, review_id: reviewId });
   } catch (err) {
-    json(res, 500, { ok: false, sms_sent: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process review SMS" });
+    if (accepted) markMarketingUncertain(recipientPhone);
+    json(res, 500, { ok: false, sms_sent: accepted, requires_review: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process review SMS" });
   }
 }
 
 // POST /api/reviews/remind — send reminder SMS (max 1 reminder; min 48h after ask)
 async function handleSendReminder(req, res) {
-  let accepted = false;
+  let accepted = false, recipientPhone = "";
   try {
     const body = await readBody(req);
     const { lead_id } = body;
@@ -348,6 +355,7 @@ async function handleSendReminder(req, res) {
     if (!recipient.ok) return json(res, recipient.status, { ok: false, sms_sent: false, error: recipient.error });
     const { name, job_type, city } = recipient.lead;
     const phone = recipient.phone;
+    recipientPhone = phone;
     const reviews = await sheets.spreadsheets.values.get({ spreadsheetId: mktId, range: "Reviews!A:T" });
     const values = reviews.data.values || [];
     const ledger = reviewLedgerEligibility(values, recipient.lead, "review_reminder");
@@ -364,8 +372,13 @@ async function handleSendReminder(req, res) {
       : `Hi ${firstName}, just a quick follow-up on your ${job_type || "recent electrical work"} with Vickery Electric — we'd appreciate your honest feedback in a Google review: ${reviewUrl} — Cody at Vickery Electric`;
 
     if (body.dry_run === true) return json(res, 200, { ok: true, sms_sent: false, dry_run: true, message_body: smsBody });
-    const smsSent = await sendSms(phone, smsBody);
-    if (!smsSent) return json(res, 502, { ok: false, sms_sent: false, error: "SMS provider did not confirm acceptance; no review status updated" });
+    const outcome = await sendSmsDetailed(phone, smsBody);
+    if (outcome.status !== "accepted") {
+      const uncertain = outcome.status === "unknown";
+      if (uncertain) markMarketingUncertain(recipientPhone);
+      return json(res, 502, {ok:false,sms_sent:false,requires_review:uncertain,error:outcome.reason});
+    }
+    const smsSent = true;
 
     accepted = true;
     const now = nowIso();
@@ -387,7 +400,8 @@ async function handleSendReminder(req, res) {
     if (!recorded) throw new Error("Lead review state was not recorded");
     json(res, 200, { ok: true, sms_sent: smsSent });
   } catch (err) {
-    json(res, 500, { ok: false, sms_sent: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process review SMS" });
+    if (accepted) markMarketingUncertain(recipientPhone);
+    json(res, 500, { ok: false, sms_sent: accepted, requires_review: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process review SMS" });
   }
 }
 
