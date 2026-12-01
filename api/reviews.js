@@ -1,7 +1,7 @@
 // api/reviews.js — Review Engine: queue, send asks, track receipts, testimonial library
 // Reviews, Templates tabs → MARKETING_SHEET_ID; Leads → CRM_SHEET_ID
 const { getSheetsClient, colToLetter } = require("../lib/sheets");
-const { loadMarketingRecipient, serializeMarketingSend, normalizeStatus, reviewLedgerEligibility, reviewEligibility, markMarketingUncertain, prepareLeadData, prepareReviewData } = require("../lib/marketingCommunication");
+const { loadMarketingRecipient, serializeMarketingSend, normalizeStatus, reviewLedgerEligibility, reviewEligibility, markMarketingUncertain, prepareLeadData, prepareReviewData, getActiveSmsTemplate } = require("../lib/marketingCommunication");
 const { sendSmsDetailed } = require("../lib/sms");
 const { getConfig } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
@@ -39,14 +39,15 @@ function daysSince(isoStr) {
   return Math.floor((Date.now() - d.getTime()) / (1000 * 60 * 60 * 24));
 }
 
-async function readTab(sheets, spreadsheetId, tab, range) {
+async function readTab(sheets, spreadsheetId, tab, range, strict = false) {
   try {
     const resp = await sheets.spreadsheets.values.get({ spreadsheetId, range: `${tab}!${range}` });
     const rows = resp.data.values || [];
-    if (rows.length < 1) return { headers: [], rows: [] };
+    if (rows.length < 1) { if (strict) throw Error(tab + " schema unavailable"); return { headers: [], rows: [] }; }
     const headers = rows[0].map(h => String(h || "").trim());
     return { headers, rows: rows.slice(1) };
-  } catch {
+  } catch (err) {
+    if (strict) throw err;
     return { headers: [], rows: [] };
   }
 }
@@ -66,20 +67,7 @@ function renderTemplate(body, vars) {
 }
 
 async function getActiveTemplate(sheets, _unused, category) {
-  try {
-    const spreadsheetId = marketingSpreadsheetId();
-    const resp = await sheets.spreadsheets.values.get({
-      spreadsheetId, range: "Templates!A:H",
-    });
-    const rows = resp.data.values || [];
-    if (rows.length < 2) return null;
-    const headers = rows[0].map(h => String(h || "").trim());
-    for (let i = 1; i < rows.length; i++) {
-      const t = toObj(headers, rows[i]);
-      if (t.category === category && norm(t.active) === "true" && norm(t.channel) === "sms" && t.body) return t;
-    }
-    return null;
-  } catch { return null; }
+  return getActiveSmsTemplate(sheets, marketingSpreadsheetId(), category);
 }
 
 async function updateClientField(sheets, spreadsheetId, leadId, updates) {
@@ -133,8 +121,8 @@ async function handleGetReviews(req, res) {
     const mktId = marketingSpreadsheetId();
 
     const [clientsData, reviewsData] = await Promise.all([
-      readTab(sheets, spreadsheetId, LEADS_TAB, "A:ZZ"),
-      readTab(sheets, mktId, REVIEWS_TAB, "A:T").catch(() => ({ headers: [], rows: [] })),
+      readTab(sheets, spreadsheetId, LEADS_TAB, "A:ZZ", true),
+      readTab(sheets, mktId, REVIEWS_TAB, "A:T", true),
     ]);
 
     // Index reviews by lead_id
