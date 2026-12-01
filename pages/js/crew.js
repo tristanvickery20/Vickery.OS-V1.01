@@ -966,29 +966,24 @@ async function sendReviewAsk(job, btn) {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
       body:    JSON.stringify({
-        phone:         job.phone,
-        customer_name: job.customer_name,
         booking_id:    job.booking_id,
       }),
     });
     const data = await res.json();
-    if (data.ok) {
+    if (res.ok && data.ok && data.sent === true) {
       btn.textContent = "Sent!";
       btn.style.background = "hsl(142 55% 35%)";
-      setTimeout(() => {
-        btn.textContent = origText;
-        btn.style.background = "";
-        btn.disabled = false;
-      }, 3000);
+      // A completed job has one review request. Leave the button disabled.
     } else {
       showToast(data.error || "Send failed", true);
-      btn.textContent = origText;
-      btn.disabled = false;
+      const uncertain = data.requires_review === true || data.sms_sent === true || String(data.error || "").includes("outcome unknown");
+      btn.textContent = uncertain ? "Review required" : origText;
+      btn.disabled = uncertain;
     }
   } catch {
-    showToast("Network error — try again", true);
-    btn.textContent = origText;
-    btn.disabled = false;
+    showToast("Send outcome unknown; verify with the office before retrying", true);
+    btn.textContent = "Review required";
+    btn.disabled = true;
   }
 }
 
