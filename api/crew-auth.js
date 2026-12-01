@@ -9,6 +9,9 @@ const {
 const { CREW_TEMPLATES, buildMessage } = require("../lib/sms");
 const { setAuthCookie } = require("../lib/auth");
 const { getConfig } = require("../lib/config");
+const { getSheetsClient } = require("../lib/sheets");
+const { resolveCrewReviewLead } = require("../lib/marketingCommunication");
+const { handleSendAsk } = require("./reviews");
 
 function json(res, status, data) {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -312,23 +315,21 @@ async function handleUpdateStaff(req, res, staffId) {
 async function handleCrewReviewAsk(req, res) {
   try {
     const session = getCrewSession(req);
-    if (!session) return json(res, 401, { ok: false, error: "Not authenticated" });
-
-    const { phone, customer_name, booking_id } = await readBody(req);
-    if (!phone) return json(res, 400, { ok: false, error: "Customer phone is required." });
-
-    const techName  = session.firstName || "Your technician";
-    const reviewUrl = process.env.GOOGLE_REVIEW_URL || "";
-    const body = reviewUrl
-      ? `Hi ${customer_name || "there"}, thank you for choosing Vickery Electric! We'd really appreciate a quick Google review: ${reviewUrl} — ${techName} at Vickery Electric`
-      : `Hi ${customer_name || "there"}, thank you for choosing Vickery Electric! We'd really appreciate a quick Google review. — ${techName} at Vickery Electric`;
-
-    const sent = await sendSms(phone, body);
-    console.log(`[crew/review-ask] booking=${booking_id} phone=${phone} sent=${sent}`);
-    json(res, 200, { ok: true, sent });
-  } catch (err) {
-    console.error("[crew/review-ask]", err.message);
-    json(res, 500, { ok: false, error: "Server error." });
+    if (!session) return json(res, 401, { ok: false, sent:false, error: "Not authenticated" });
+    const body = await readBody(req);
+    if (!body.booking_id) return json(res, 400, {ok:false,sent:false,error:"booking_id required"});
+    const spreadsheetId = process.env.CRM_SHEET_ID;
+    if (!spreadsheetId) return json(res, 503, {ok:false,sent:false,error:"CRM storage unavailable"});
+    const sheets = await getSheetsClient();
+    const [bookings,leads] = await Promise.all([
+      sheets.spreadsheets.values.get({spreadsheetId,range:"Bookings!A:ZZ"}),
+      sheets.spreadsheets.values.get({spreadsheetId,range:"Leads!A:ZZ"}),
+    ]);
+    const link = resolveCrewReviewLead(bookings.data.values || [],leads.data.values || [],body.booking_id,session);
+    if (!link.ok) return json(res,link.status,{ok:false,sent:false,error:link.error});
+    return await handleSendAsk(req,res,{lead_id:link.leadId,expectedPhone:link.phone,dry_run:body.dry_run===true});
+  } catch {
+    return json(res,500,{ok:false,sent:false,error:"Unable to verify booking or send review request"});
   }
 }
 
