@@ -58,6 +58,29 @@ window.Mkt = (function () {
     document.body.appendChild(el);
     setTimeout(() => el.remove(), 3500);
   }
+  // Marketing sends are successful only when the provider accepts the SMS.
+  async function sendMarketingRequest(url, leadId) {
+    let result;
+    try {
+      result = await window.Api.fetchJson(url, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_id: leadId }),
+      });
+    } catch (err) {
+      try { result = JSON.parse(err.message); }
+      catch { throw new Error("Send outcome unknown; verify before retrying"); }
+    }
+    if (result && result.ok === true && result.sms_sent === true) return result;
+    const error = new Error(result?.error || "SMS was not accepted");
+    error.requiresReview = result?.sms_sent === true;
+    throw error;
+  }
+  function showMarketingSendError(err, btn, retryLabel) {
+    toast(err.message, "error");
+    if (!btn) return;
+    btn.disabled = err.requiresReview === true || err.message.includes("outcome unknown");
+    btn.textContent = btn.disabled ? "Review required" : retryLabel;
+  }
   function safeId(s) {
     return String(s || "").replace(/[^a-zA-Z0-9_-]/g, "_");
   }
@@ -359,45 +382,25 @@ window.Mkt = (function () {
 
   async function sendReviewAsk(leadId, btn) {
     if (!leadId) return;
-    const r = Store.queue[leadId] || {};
     if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
     try {
-      const d = await window.Api.fetchJson("/api/reviews/ask", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ lead_id: leadId, name: r.name, phone: r.phone, job_type: r.job_type }),
-      });
-      if (d.ok) {
-        toast(d.sms_sent ? "Review ask sent via SMS!" : "Review ask logged (SMS not yet configured).", "success");
+      await sendMarketingRequest("/api/reviews/ask", leadId);
+      toast("Review request accepted by SMS provider.", "success");
         setTimeout(() => loadReviews(), 600);
-      } else {
-        toast("Error: " + (d.error || "unknown"), "error");
-        if (btn) { btn.disabled = false; btn.textContent = "Send Review Ask"; }
-      }
-    } catch (e) {
-      toast("Error: " + e.message, "error");
-      if (btn) { btn.disabled = false; btn.textContent = "Send Review Ask"; }
+    } catch (err) {
+      showMarketingSendError(err, btn, "Send Review Ask");
     }
   }
 
   async function sendReminder(leadId, btn) {
     if (!leadId) return;
-    const r = Store.pending[leadId] || {};
     if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
     try {
-      const d = await window.Api.fetchJson("/api/reviews/remind", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ lead_id: leadId, name: r.name, phone: r.phone, job_type: r.job_type }),
-      });
-      if (d.ok) {
-        toast(d.sms_sent ? "Reminder sent via SMS!" : "Reminder logged (SMS not configured).", "success");
+      await sendMarketingRequest("/api/reviews/remind", leadId);
+      toast("Review reminder accepted by SMS provider.", "success");
         setTimeout(() => loadReviews(), 600);
-      } else {
-        toast("Error: " + (d.error || "unknown"), "error");
-        if (btn) { btn.disabled = false; btn.textContent = "Send Reminder"; }
-      }
-    } catch (e) {
-      toast("Error: " + e.message, "error");
-      if (btn) { btn.disabled = false; btn.textContent = "Send Reminder"; }
+    } catch (err) {
+      showMarketingSendError(err, btn, "Send Reminder");
     }
   }
 
@@ -508,23 +511,14 @@ window.Mkt = (function () {
   }
 
   async function sendFollowup(leadId, btn) {
-    const r = Store.followup[leadId] || {};
+    if (!leadId) return;
     if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
     try {
-      const d = await window.Api.fetchJson("/api/marketing/followup/send", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ lead_id: leadId, name: r.name, phone: r.phone, job_type: r.job_type }),
-      });
-      if (d.ok) {
-        toast(d.sms_sent ? "Follow-up sent!" : "Logged (SMS not configured).", "success");
+      await sendMarketingRequest("/api/marketing/followup/send", leadId);
+      toast("Follow-up accepted by SMS provider.", "success");
         if (btn) { btn.textContent = "Sent"; btn.style.background = "hsl(145 60% 38%)"; }
-      } else {
-        toast("Error: " + (d.error || "unknown"), "error");
-        if (btn) { btn.disabled = false; btn.textContent = "Send Text"; }
-      }
-    } catch (e) {
-      toast("Error: " + e.message, "error");
-      if (btn) { btn.disabled = false; btn.textContent = "Send Text"; }
+    } catch (err) {
+      showMarketingSendError(err, btn, "Send Text");
     }
   }
 
@@ -624,21 +618,10 @@ window.Mkt = (function () {
         if (!window.confirm(`Send a text to ${name || phone}?`)) return;
         btn.disabled = true; btn.textContent = "Sending…";
         try {
-          if (seg === "needs_review_ask") {
-            await window.Api.fetchJson("/api/reviews/ask", {
-              method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ lead_id: leadId, name, phone }),
-            });
-          } else {
-            await window.Api.fetchJson("/api/marketing/followup/send", {
-              method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ lead_id: leadId, name, phone }),
-            });
-          }
+          await sendMarketingRequest(seg === "needs_review_ask" ? "/api/reviews/ask" : "/api/marketing/followup/send", leadId);
           btn.textContent = "Sent";
         } catch (e) {
-          btn.disabled = false; btn.textContent = "Send";
-          alert("Error: " + e.message);
+          showMarketingSendError(e, btn, "Send");
         }
       });
     });
