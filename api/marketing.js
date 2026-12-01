@@ -1,13 +1,13 @@
 // api/marketing.js — Marketing Hub: Overview scoreboard, Segments, Follow-up queue
 // Reviews, Templates tabs → MARKETING_SHEET_ID
 const { getSheetsClient, colToLetter } = require("../lib/sheets");
-const { loadMarketingRecipient, serializeMarketingSend, selectMarketingRecipient, normalizeStatus, reviewEligibility } = require("../lib/marketingCommunication");
-const { sendSms } = require("../lib/staff");
+const { loadMarketingRecipient, serializeMarketingSend, selectMarketingRecipient, normalizeStatus, reviewEligibility, markMarketingUncertain } = require("../lib/marketingCommunication");
+const { sendSmsDetailed } = require("../lib/sms");
 const { getConfig, setConfigKeys } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
 
 const COMPLETE_STATUSES = ["complete", "completed", "paid", "closed", "invoiced"];
-const BOOKED_STATUSES   = ["scheduled", "in progress", "complete", "completed", "paid", "closed", "invoiced"];
+const BOOKED_STATUSES   = ["scheduled", "in_progress", "complete", "completed", "paid", "closed", "invoiced"];
 const STALE_QUOTE_STATUSES = ["estimate_sent", "awaiting_response", "new", "quoted"];
 const QUOTED_STATUSES   = ["quoted", "estimate_sent", "awaiting_response"];
 
@@ -435,7 +435,7 @@ async function handleGetFollowupQueue(req, res) {
 
 // POST /api/marketing/followup/send — fire template SMS for stale quote
 async function handleSendFollowup(req, res) {
-  let accepted = false;
+  let accepted = false, recipientPhone = "";
   try {
     const body = await readBody(req);
     const { lead_id } = body;
@@ -445,6 +445,7 @@ async function handleSendFollowup(req, res) {
     const spreadsheetId = process.env.CRM_SHEET_ID;
     const recipient = await loadMarketingRecipient(sheets, spreadsheetId, lead_id, "quote_followup");
     if (!recipient.ok) return json(res, recipient.status, { ok: false, sms_sent: false, error: recipient.error });
+    recipientPhone = recipient.phone;
     const { name, job_type } = recipient.lead;
     const config = await getConfig();
 
@@ -457,8 +458,13 @@ async function handleSendFollowup(req, res) {
       : `Hi ${firstName}, this is Cody from Vickery Electric — just checking in on your quote for ${service}. Let us know if you have any questions!`;
 
     if (body.dry_run === true) return json(res, 200, { ok: true, sms_sent: false, dry_run: true, message_body: smsBody });
-    const smsSent = await sendSms(recipient.phone, smsBody);
-    if (!smsSent) return json(res, 502, { ok: false, sms_sent: false, error: "SMS provider did not confirm acceptance; no contact status updated" });
+    const outcome = await sendSmsDetailed(recipient.phone, smsBody);
+    if (outcome.status !== "accepted") {
+      const uncertain = outcome.status === "unknown";
+      if (uncertain) markMarketingUncertain(recipientPhone);
+      return json(res, 502, {ok:false,sms_sent:false,requires_review:uncertain,error:outcome.reason});
+    }
+    const smsSent = true;
 
     accepted = true;
     // Log the follow-up touch on the client: update last_activity_at and last_followup_at
@@ -479,7 +485,8 @@ async function handleSendFollowup(req, res) {
 
     json(res, 200, { ok: true, sms_sent: smsSent, message_body: smsBody });
   } catch (err) {
-    json(res, 500, { ok: false, sms_sent: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process marketing SMS" });
+    if (accepted) markMarketingUncertain(recipientPhone);
+    json(res, 500, { ok: false, sms_sent: accepted, requires_review: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process marketing SMS" });
   }
 }
 
