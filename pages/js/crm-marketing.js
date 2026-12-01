@@ -72,7 +72,7 @@ window.Mkt = (function () {
     }
     if (result && result.ok === true && result.sms_sent === true) return result;
     const error = new Error(result?.error || "SMS was not accepted");
-    error.requiresReview = result?.sms_sent === true;
+    error.requiresReview = result?.sms_sent === true || result?.requires_review === true;
     throw error;
   }
   function showMarketingSendError(err, btn, retryLabel) {
