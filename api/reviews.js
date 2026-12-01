@@ -270,6 +270,7 @@ async function handleGetReviews(req, res) {
 
 // POST /api/reviews/ask — send review ask SMS
 async function handleSendAsk(req, res) {
+  let accepted = false;
   try {
     const body = await readBody(req);
     const { lead_id } = body;
@@ -289,7 +290,13 @@ async function handleSendAsk(req, res) {
     const reviewLeadIndex = reviewHeaders.indexOf("lead_id");
     const complaintIndex = reviewHeaders.indexOf("complaint_flag");
     if (reviewLeadIndex < 0 || complaintIndex < 0) return json(res, 409, { ok: false, sms_sent: false, error: "Review tracking fields are missing" });
-    if (values.slice(1).some(row => [lead_id, recipient.lead.id, recipient.lead.lead_id].filter(Boolean).includes(String(row[reviewLeadIndex] || "").trim()) && ["true", "yes", "1"].includes(norm(row[complaintIndex])))) return json(res, 409, { ok: false, sms_sent: false, error: "Review requires manual assessment" });
+    const relatedReviews = values.slice(1).map((row, i) => ({row, number: i + 2})).filter(entry => [String(lead_id), recipient.lead.id, recipient.lead.lead_id].filter(Boolean).includes(String(entry.row[reviewLeadIndex] || "").trim()));
+    const askIndex = reviewHeaders.indexOf("ask_sent_at");
+    const reminderIndex = reviewHeaders.indexOf("reminder_sent_at");
+    const receivedIndex = reviewHeaders.indexOf("review_received_at");
+    if ([askIndex, reminderIndex, receivedIndex].some(i => i < 0)) return json(res, 409, { ok: false, sms_sent: false, error: "Review history fields are missing" });
+    if (relatedReviews.some(entry => ["true", "yes", "1"].includes(norm(entry.row[complaintIndex])))) return json(res, 409, { ok: false, sms_sent: false, error: "Review requires manual assessment" });
+    if (relatedReviews.length) return json(res, 409, { ok: false, sms_sent: false, error: "A review record already exists for this job; reconcile it before sending" });
     const config = await getConfig();
 
     const reviewUrl = config.google_review_url || "https://g.page/r/vickeryelectric/review";
@@ -305,13 +312,14 @@ async function handleSendAsk(req, res) {
     const smsSent = await sendSms(phone, smsBody);
     if (!smsSent) return json(res, 502, { ok: false, sms_sent: false, error: "SMS provider did not confirm acceptance; no review status updated" });
 
+    accepted = true;
     const now = nowIso();
 
     // Create Reviews row (on Marketing sheet)
     const reviewId = "REV-" + Date.now();
-    const revHeaders = (await readTab(sheets, mktId, REVIEWS_TAB, "1:1")).headers;
+    const revHeaders = reviewHeaders;
     const revObj = {
-      id: reviewId, created_at: now, lead_id,
+      id: reviewId, created_at: now, lead_id: recipient.lead.lead_id || recipient.lead.id,
       customer_name: name || "", phone: phone || "",
       job_type: job_type || "", city: city || "",
       ask_sent_at: now, ask_channel: "SMS",
@@ -329,19 +337,21 @@ async function handleSendAsk(req, res) {
     });
 
     // Update Leads review_status (on CRM sheet)
-    await updateClientField(sheets, spreadsheetId, lead_id, {
+    const recorded = await updateClientField(sheets, spreadsheetId, recipient.lead.id, {
       review_status: "asked",
       review_ask_sent_at: now,
     });
 
+    if (!recorded) throw new Error("Lead review state was not recorded");
     json(res, 200, { ok: true, sms_sent: smsSent, review_id: reviewId });
   } catch (err) {
-    json(res, 500, { ok: false, error: err.message });
+    json(res, 500, { ok: false, sms_sent: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process review SMS" });
   }
 }
 
 // POST /api/reviews/remind — send reminder SMS (max 1 reminder; min 48h after ask)
 async function handleSendReminder(req, res) {
+  let accepted = false;
   try {
     const body = await readBody(req);
     const { lead_id } = body;
@@ -361,7 +371,13 @@ async function handleSendReminder(req, res) {
     const reviewLeadIndex = reviewHeaders.indexOf("lead_id");
     const complaintIndex = reviewHeaders.indexOf("complaint_flag");
     if (reviewLeadIndex < 0 || complaintIndex < 0) return json(res, 409, { ok: false, sms_sent: false, error: "Review tracking fields are missing" });
-    if (values.slice(1).some(row => [lead_id, recipient.lead.id, recipient.lead.lead_id].filter(Boolean).includes(String(row[reviewLeadIndex] || "").trim()) && ["true", "yes", "1"].includes(norm(row[complaintIndex])))) return json(res, 409, { ok: false, sms_sent: false, error: "Review requires manual assessment" });
+    const relatedReviews = values.slice(1).map((row, i) => ({row, number: i + 2})).filter(entry => [String(lead_id), recipient.lead.id, recipient.lead.lead_id].filter(Boolean).includes(String(entry.row[reviewLeadIndex] || "").trim()));
+    const askIndex = reviewHeaders.indexOf("ask_sent_at");
+    const reminderIndex = reviewHeaders.indexOf("reminder_sent_at");
+    const receivedIndex = reviewHeaders.indexOf("review_received_at");
+    if ([askIndex, reminderIndex, receivedIndex].some(i => i < 0)) return json(res, 409, { ok: false, sms_sent: false, error: "Review history fields are missing" });
+    if (relatedReviews.some(entry => ["true", "yes", "1"].includes(norm(entry.row[complaintIndex])))) return json(res, 409, { ok: false, sms_sent: false, error: "Review requires manual assessment" });
+    if (relatedReviews.length !== 1 || !relatedReviews[0].row[askIndex] || relatedReviews[0].row[reminderIndex] || relatedReviews[0].row[receivedIndex]) return json(res, 409, { ok: false, sms_sent: false, error: "Review ledger does not permit a reminder" });
     const config = await getConfig();
 
     const reviewUrl = config.google_review_url || "https://g.page/r/vickeryelectric/review";
@@ -376,37 +392,27 @@ async function handleSendReminder(req, res) {
     const smsSent = await sendSms(phone, smsBody);
     if (!smsSent) return json(res, 502, { ok: false, sms_sent: false, error: "SMS provider did not confirm acceptance; no review status updated" });
 
+    accepted = true;
     const now = nowIso();
 
-    // Update Reviews row (on Marketing sheet)
-    const reviewsData = await readTab(sheets, mktId, REVIEWS_TAB, "A:T");
-    const lidIdx = reviewsData.headers.indexOf("lead_id");
-    const remIdx = reviewsData.headers.indexOf("reminder_sent_at");
-    if (lidIdx >= 0 && remIdx >= 0) {
-      for (let i = 0; i < reviewsData.rows.length; i++) {
-        const rowLid = String(reviewsData.rows[i][lidIdx] || "").trim();
-        if (rowLid === lead_id) {
-          const colLetter = c => String.fromCharCode(65 + c);
-          await sheets.spreadsheets.values.update({
-            spreadsheetId: mktId,
-            range: `${REVIEWS_TAB}!${colLetter(remIdx)}${i + 2}`,
-            valueInputOption: "RAW",
-            requestBody: { values: [[now]] },
-          });
-          break;
-        }
-      }
-    }
+    // Write the verified ledger row; the index is within A:T.
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: mktId,
+      range: `${REVIEWS_TAB}!${String.fromCharCode(65 + reminderIndex)}${relatedReviews[0].number}`,
+      valueInputOption: "RAW",
+      requestBody: { values: [[now]] },
+    });
 
     // Update Leads review fields (on CRM sheet)
-    await updateClientField(sheets, spreadsheetId, lead_id, {
+    const recorded = await updateClientField(sheets, spreadsheetId, recipient.lead.id, {
       review_status: "reminded",
       review_reminder_sent_at: now,
     });
 
+    if (!recorded) throw new Error("Lead review state was not recorded");
     json(res, 200, { ok: true, sms_sent: smsSent });
   } catch (err) {
-    json(res, 500, { ok: false, error: err.message });
+    json(res, 500, { ok: false, sms_sent: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process review SMS" });
   }
 }
 
