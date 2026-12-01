@@ -1,7 +1,7 @@
 // api/marketing.js — Marketing Hub: Overview scoreboard, Segments, Follow-up queue
 // Reviews, Templates tabs → MARKETING_SHEET_ID
 const { getSheetsClient, colToLetter } = require("../lib/sheets");
-const { loadMarketingRecipient, serializeMarketingSend, selectMarketingRecipient, normalizeStatus, reviewEligibility, markMarketingUncertain } = require("../lib/marketingCommunication");
+const { loadMarketingRecipient, serializeMarketingSend, selectMarketingRecipient, normalizeStatus, reviewEligibility, markMarketingUncertain, prepareLeadData, prepareReviewData } = require("../lib/marketingCommunication");
 const { sendSmsDetailed } = require("../lib/sms");
 const { getConfig, setConfigKeys } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
@@ -72,7 +72,7 @@ async function getActiveTemplate(sheets, _unused, category) {
     const headers = rows[0].map(h => String(h || "").trim());
     for (let i = 1; i < rows.length; i++) {
       const t = toObj(headers, rows[i]);
-      if (t.category === category && norm(t.active) === "true") return t;
+      if (t.category === category && norm(t.active) === "true" && norm(t.channel) === "sms" && t.body) return t;
     }
     return null;
   } catch { return null; }
@@ -129,7 +129,7 @@ async function handleGetOverview(req, res) {
     for (const row of rows) {
       if (!row || !row.length || !String(row[0] || "").trim()) continue;
 
-      const status = normalizeStatus(row[statusIdx]);
+      const status = normalizeStatus(row[statusIdx] || row[headers.indexOf("status_code")]);
       const src    = String(row[srcIdx] || "").trim() || "Unknown";
       const inv    = Number(row[invIdx] || 0);
       const paid   = Number(row[paidIdx] || 0);
@@ -257,8 +257,8 @@ async function handleGetSegments(req, res) {
     ]);
 
     const { headers, rows } = clientsData;
-    const leadValues = [headers, ...rows];
-    const reviewValues = [reviewsData.headers, ...reviewsData.rows];
+    const leadValues = prepareLeadData([headers, ...rows]);
+    const reviewValues = prepareReviewData([reviewsData.headers, ...reviewsData.rows]);
     const statusIdx  = (headers.indexOf("status") >= 0 ? headers.indexOf("status") : headers.indexOf("status_code"));
     const smsIdx     = headers.indexOf("sms_opt_in");
     const actIdx     = headers.indexOf("last_activity_at");
@@ -289,7 +289,7 @@ async function handleGetSegments(req, res) {
     for (const row of rows) {
       if (!row || !row.length || !String(row[0] || "").trim()) continue;
       const phone = String(row[phoneIdx] || "").trim().replace(/\D/g, "");
-      const status = normalizeStatus(row[statusIdx]);
+      const status = normalizeStatus(row[statusIdx] || row[headers.indexOf("status_code")]);
       if (COMPLETE_STATUSES.includes(status) && phone) {
         phoneCompletions[phone] = (phoneCompletions[phone] || 0) + 1;
       }
@@ -304,7 +304,7 @@ async function handleGetSegments(req, res) {
       const name    = String(row[nameIdx] || "").trim() || "Unknown";
       const phone   = String(row[phoneIdx] || "").trim();
       const email   = String(row[emailIdx] || "").trim();
-      const status  = normalizeStatus(row[statusIdx]);
+      const status  = normalizeStatus(row[statusIdx] || row[headers.indexOf("status_code")]);
       const smsOpt  = String(row[smsIdx] || "").trim();
       const lastAct = String(row[actIdx] || row[createdIdx] || "").trim();
       const revStat = String(row[revStatIdx] || "").trim();
@@ -385,7 +385,7 @@ async function handleGetFollowupQueue(req, res) {
     const { headers, rows } = await readTabRows(sheets, spreadsheetId, "Leads");
 
     const statusIdx  = headers.indexOf("status") >= 0 ? headers.indexOf("status") : headers.indexOf("status_code");
-    const leadValues = [headers, ...rows];
+    const leadValues = prepareLeadData([headers, ...rows]);
     const actIdx     = headers.indexOf("updated_at");
     const createdIdx = headers.indexOf("created_at");
     const nameIdx    = headers.indexOf("name");
@@ -401,7 +401,7 @@ async function handleGetFollowupQueue(req, res) {
 
     for (const row of rows) {
       if (!row || !row.length || !String(row[0] || "").trim()) continue;
-      const status = normalizeStatus(row[statusIdx]);
+      const status = normalizeStatus(row[statusIdx] || row[headers.indexOf("status_code")]);
       if (!STALE_QUOTE_STATUSES.includes(status)) continue;
 
       const id     = String(row[idIdx] || "").trim();
