@@ -1,6 +1,7 @@
 // api/reviews.js — Review Engine: queue, send asks, track receipts, testimonial library
 // Reviews, Templates tabs → MARKETING_SHEET_ID; Leads → CRM_SHEET_ID
 const { getSheetsClient } = require("../lib/sheets");
+const { loadMarketingRecipient, serializeMarketingSend } = require("../lib/marketingCommunication");
 const { sendSms } = require("../lib/staff");
 const { getConfig } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
@@ -271,35 +272,24 @@ async function handleGetReviews(req, res) {
 async function handleSendAsk(req, res) {
   try {
     const body = await readBody(req);
-    const { lead_id, name, phone, job_type, city } = body;
+    const { lead_id } = body;
     if (!lead_id) return json(res, 400, { ok: false, error: "lead_id required" });
 
     const sheets = await getSheetsClient();
     const spreadsheetId = process.env.CRM_SHEET_ID;
     const mktId = marketingSpreadsheetId();
 
-    // Prevent duplicate ask — check current review_status on this client
-    const clientsResp = await sheets.spreadsheets.values.get({
-      spreadsheetId, range: `${LEADS_TAB}!A:ZZ`,
-    });
-    const cRows = clientsResp.data.values || [];
-    if (cRows.length > 1) {
-      const cHeaders = cRows[0].map(h => String(h || "").trim());
-      const cIdIdx = cHeaders.indexOf("id");
-      const cLidIdx = cHeaders.indexOf("id"); // Leads use id directly
-      const cRevStatIdx = cHeaders.indexOf("review_status");
-      for (let i = 1; i < cRows.length; i++) {
-        const rowId  = String(cRows[i][cIdIdx] || "").trim();
-        const rowLid = String(cRows[i][cLidIdx] || "").trim();
-        if (rowId === lead_id || rowLid === lead_id) {
-          const existing = cRevStatIdx >= 0 ? String(cRows[i][cRevStatIdx] || "").trim() : "";
-          if (existing && existing !== "none" && existing !== "") {
-            return json(res, 409, { ok: false, error: `Review already in progress: status is '${existing}'` });
-          }
-          break;
-        }
-      }
-    }
+    const recipient = await loadMarketingRecipient(sheets, spreadsheetId, lead_id, "review_ask");
+    if (!recipient.ok) return json(res, recipient.status, { ok: false, sms_sent: false, error: recipient.error });
+    const { name, job_type, city } = recipient.lead;
+    const phone = recipient.phone;
+    const reviews = await sheets.spreadsheets.values.get({ spreadsheetId: mktId, range: "Reviews!A:T" });
+    const values = reviews.data.values || [];
+    const reviewHeaders = (values[0] || []).map(h => String(h || "").trim());
+    const reviewLeadIndex = reviewHeaders.indexOf("lead_id");
+    const complaintIndex = reviewHeaders.indexOf("complaint_flag");
+    if (reviewLeadIndex < 0 || complaintIndex < 0) return json(res, 409, { ok: false, sms_sent: false, error: "Review tracking fields are missing" });
+    if (values.slice(1).some(row => [lead_id, recipient.lead.id, recipient.lead.lead_id].filter(Boolean).includes(String(row[reviewLeadIndex] || "").trim()) && ["true", "yes", "1"].includes(norm(row[complaintIndex])))) return json(res, 409, { ok: false, sms_sent: false, error: "Review requires manual assessment" });
     const config = await getConfig();
 
     const reviewUrl = config.google_review_url || "https://g.page/r/vickeryelectric/review";
@@ -311,14 +301,9 @@ async function handleSendAsk(req, res) {
       ? renderTemplate(template.body, { first_name: firstName, service, review_link: reviewUrl, city: city || "Orange, TX" })
       : `Hi ${firstName}, thanks for choosing Vickery Electric for ${service}! A quick Google review means the world to us: ${reviewUrl} — Cody at Vickery Electric`;
 
-    let smsSent = false;
-    let phoneClean = String(phone || "").replace(/\D/g, "");
-    if (phoneClean.length === 10) phoneClean = "+1" + phoneClean;
-    else if (phoneClean.length === 11) phoneClean = "+" + phoneClean;
-
-    if (phoneClean.length >= 11) {
-      smsSent = await sendSms(phoneClean, smsBody);
-    }
+    if (body.dry_run === true) return json(res, 200, { ok: true, sms_sent: false, dry_run: true, message_body: smsBody });
+    const smsSent = await sendSms(phone, smsBody);
+    if (!smsSent) return json(res, 502, { ok: false, sms_sent: false, error: "SMS provider did not confirm acceptance; no review status updated" });
 
     const now = nowIso();
 
@@ -359,45 +344,24 @@ async function handleSendAsk(req, res) {
 async function handleSendReminder(req, res) {
   try {
     const body = await readBody(req);
-    const { lead_id, name, phone, job_type, city } = body;
+    const { lead_id } = body;
     if (!lead_id) return json(res, 400, { ok: false, error: "lead_id required" });
 
     const sheets = await getSheetsClient();
     const spreadsheetId = process.env.CRM_SHEET_ID;
     const mktId = marketingSpreadsheetId();
 
-    // Enforce eligibility: must be status=asked, 48h+ elapsed, not already reminded
-    const clientsResp = await sheets.spreadsheets.values.get({
-      spreadsheetId, range: `${LEADS_TAB}!A:ZZ`,
-    });
-    const cRows = clientsResp.data.values || [];
-    if (cRows.length > 1) {
-      const cH = cRows[0].map(h => String(h || "").trim());
-      const cIdIdx      = cH.indexOf("id");
-      const cLidIdx     = cH.indexOf("id"); // Leads use id directly
-      const cRevStatIdx = cH.indexOf("review_status");
-      const cAskIdx     = cH.indexOf("review_ask_sent_at");
-      const cRemIdx     = cH.indexOf("review_reminder_sent_at");
-      for (let i = 1; i < cRows.length; i++) {
-        const rowId  = String(cRows[i][cIdIdx] || "").trim();
-        const rowLid = String(cRows[i][cLidIdx] || "").trim();
-        if (rowId === lead_id || rowLid === lead_id) {
-          const revStat = cRevStatIdx >= 0 ? String(cRows[i][cRevStatIdx] || "").trim() : "";
-          if (revStat !== "asked") {
-            return json(res, 409, { ok: false, error: `Cannot send reminder: review_status is '${revStat}' (must be 'asked')` });
-          }
-          const askAt = cAskIdx >= 0 ? String(cRows[i][cAskIdx] || "").trim() : "";
-          if (daysSince(askAt) < 2) {
-            return json(res, 409, { ok: false, error: "Cannot send reminder: minimum 48 hours must pass after initial ask" });
-          }
-          const remAt = cRemIdx >= 0 ? String(cRows[i][cRemIdx] || "").trim() : "";
-          if (remAt) {
-            return json(res, 409, { ok: false, error: "Reminder already sent for this lead (one reminder maximum)" });
-          }
-          break;
-        }
-      }
-    }
+    const recipient = await loadMarketingRecipient(sheets, spreadsheetId, lead_id, "review_reminder");
+    if (!recipient.ok) return json(res, recipient.status, { ok: false, sms_sent: false, error: recipient.error });
+    const { name, job_type, city } = recipient.lead;
+    const phone = recipient.phone;
+    const reviews = await sheets.spreadsheets.values.get({ spreadsheetId: mktId, range: "Reviews!A:T" });
+    const values = reviews.data.values || [];
+    const reviewHeaders = (values[0] || []).map(h => String(h || "").trim());
+    const reviewLeadIndex = reviewHeaders.indexOf("lead_id");
+    const complaintIndex = reviewHeaders.indexOf("complaint_flag");
+    if (reviewLeadIndex < 0 || complaintIndex < 0) return json(res, 409, { ok: false, sms_sent: false, error: "Review tracking fields are missing" });
+    if (values.slice(1).some(row => [lead_id, recipient.lead.id, recipient.lead.lead_id].filter(Boolean).includes(String(row[reviewLeadIndex] || "").trim()) && ["true", "yes", "1"].includes(norm(row[complaintIndex])))) return json(res, 409, { ok: false, sms_sent: false, error: "Review requires manual assessment" });
     const config = await getConfig();
 
     const reviewUrl = config.google_review_url || "https://g.page/r/vickeryelectric/review";
@@ -408,14 +372,9 @@ async function handleSendReminder(req, res) {
       ? renderTemplate(template.body, { first_name: firstName, service: job_type || "service", review_link: reviewUrl, city: city || "" })
       : `Hi ${firstName}, just a quick follow-up on your ${job_type || "recent electrical work"} with Vickery Electric — if you had a great experience, we'd love a Google review: ${reviewUrl} — Cody at Vickery Electric`;
 
-    let smsSent = false;
-    let phoneClean = String(phone || "").replace(/\D/g, "");
-    if (phoneClean.length === 10) phoneClean = "+1" + phoneClean;
-    else if (phoneClean.length === 11) phoneClean = "+" + phoneClean;
-
-    if (phoneClean.length >= 11) {
-      smsSent = await sendSms(phoneClean, smsBody);
-    }
+    if (body.dry_run === true) return json(res, 200, { ok: true, sms_sent: false, dry_run: true, message_body: smsBody });
+    const smsSent = await sendSms(phone, smsBody);
+    if (!smsSent) return json(res, 502, { ok: false, sms_sent: false, error: "SMS provider did not confirm acceptance; no review status updated" });
 
     const now = nowIso();
 
@@ -516,7 +475,7 @@ async function handleUpdateReview(req, res, reviewId) {
 
 module.exports = {
   handleGetReviews,
-  handleSendAsk,
-  handleSendReminder,
+  handleSendAsk: serializeMarketingSend(handleSendAsk),
+  handleSendReminder: serializeMarketingSend(handleSendReminder),
   handleUpdateReview,
 };
