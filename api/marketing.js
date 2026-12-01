@@ -1,6 +1,7 @@
 // api/marketing.js — Marketing Hub: Overview scoreboard, Segments, Follow-up queue
 // Reviews, Templates tabs → MARKETING_SHEET_ID
-const { getSheetsClient } = require("../lib/sheets");
+const { getSheetsClient, colToLetter } = require("../lib/sheets");
+const { loadMarketingRecipient, serializeMarketingSend } = require("../lib/marketingCommunication");
 const { sendSms } = require("../lib/staff");
 const { getConfig, setConfigKeys } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
@@ -431,11 +432,14 @@ async function handleGetFollowupQueue(req, res) {
 async function handleSendFollowup(req, res) {
   try {
     const body = await readBody(req);
-    const { lead_id, name, phone, job_type } = body;
+    const { lead_id } = body;
     if (!lead_id) return json(res, 400, { ok: false, error: "lead_id required" });
 
     const sheets = await getSheetsClient();
     const spreadsheetId = process.env.CRM_SHEET_ID;
+    const recipient = await loadMarketingRecipient(sheets, spreadsheetId, lead_id, "quote_followup");
+    if (!recipient.ok) return json(res, recipient.status, { ok: false, sms_sent: false, error: recipient.error });
+    const { name, job_type } = recipient.lead;
     const config = await getConfig();
 
     const template = await getActiveTemplate(sheets, spreadsheetId, "quote_followup");
@@ -446,27 +450,22 @@ async function handleSendFollowup(req, res) {
       ? renderTemplate(template.body, { first_name: firstName, service, review_link: config.google_review_url || "" })
       : `Hi ${firstName}, this is Cody from Vickery Electric — just checking in on your quote for ${service}. Let us know if you have any questions!`;
 
-    let phoneClean = String(phone || "").replace(/\D/g, "");
-    if (phoneClean.length === 10) phoneClean = "+1" + phoneClean;
-    else if (phoneClean.length === 11) phoneClean = "+" + phoneClean;
-
-    let smsSent = false;
-    if (phoneClean.length >= 11) {
-      smsSent = await sendSms(phoneClean, smsBody);
-    }
+    if (body.dry_run === true) return json(res, 200, { ok: true, sms_sent: false, dry_run: true, message_body: smsBody });
+    const smsSent = await sendSms(recipient.phone, smsBody);
+    if (!smsSent) return json(res, 502, { ok: false, sms_sent: false, error: "SMS provider did not confirm acceptance; no contact status updated" });
 
     // Log the follow-up touch on the client: update last_activity_at and last_followup_at
     const now = new Date().toISOString();
     const { headers, rows } = await readTabRows(sheets, spreadsheetId, "Leads");
-    const lidIdx2     = headers.indexOf("id");
+    const lidIdx2     = headers.indexOf("lead_id");
     const idIdx2      = headers.indexOf("id");
     const actIdx2     = headers.indexOf("last_activity_at");
     const followupIdx = headers.indexOf("last_followup_at");
     for (let i = 0; i < rows.length; i++) {
       const rowId   = String(rows[i][idIdx2] || "").trim();
       const rowLid  = String(rows[i][lidIdx2] || "").trim();
-      if (rowId === lead_id || rowLid === lead_id) {
-        const colLetter = c => String.fromCharCode(65 + c);
+      if (rowId === recipient.lead.id || (rowLid && rowLid === recipient.lead.id)) {
+        const colLetter = colToLetter;
         const updateOps = [];
         if (actIdx2 >= 0) {
           updateOps.push({ range: `Leads!${colLetter(actIdx2)}${i + 2}`, values: [[now]] });
@@ -632,7 +631,7 @@ module.exports = {
   handleGetOverview,
   handleGetSegments,
   handleGetFollowupQueue,
-  handleSendFollowup,
+  handleSendFollowup: serializeMarketingSend(handleSendFollowup),
   handleGetSources,
   handleGetMarketingSettings,
   handleSaveMarketingSettings,
