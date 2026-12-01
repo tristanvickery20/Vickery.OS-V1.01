@@ -1,7 +1,7 @@
 // api/marketing.js — Marketing Hub: Overview scoreboard, Segments, Follow-up queue
 // Reviews, Templates tabs → MARKETING_SHEET_ID
 const { getSheetsClient, colToLetter } = require("../lib/sheets");
-const { loadMarketingRecipient, serializeMarketingSend, selectMarketingRecipient, normalizeStatus, reviewEligibility, markMarketingUncertain, prepareLeadData, prepareReviewData } = require("../lib/marketingCommunication");
+const { loadMarketingRecipient, serializeMarketingSend, selectMarketingRecipient, normalizeStatus, reviewEligibility, markMarketingUncertain, prepareLeadData, prepareReviewData, getActiveSmsTemplate } = require("../lib/marketingCommunication");
 const { sendSmsDetailed } = require("../lib/sms");
 const { getConfig, setConfigKeys } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
@@ -37,14 +37,15 @@ function daysSince(isoStr) {
   return Math.floor((Date.now() - d.getTime()) / (1000 * 60 * 60 * 24));
 }
 
-async function readTabRows(sheets, spreadsheetId, tab) {
+async function readTabRows(sheets, spreadsheetId, tab, strict = false) {
   try {
     const resp = await sheets.spreadsheets.values.get({ spreadsheetId, range: `${tab}!A:ZZ` });
     const rows = resp.data.values || [];
-    if (rows.length < 1) return { headers: [], rows: [] };
+    if (rows.length < 1) { if (strict) throw Error(tab + " schema unavailable"); return { headers: [], rows: [] }; }
     const headers = rows[0].map(h => String(h || "").trim());
     return { headers, rows: rows.slice(1) };
-  } catch {
+  } catch (err) {
+    if (strict) throw err;
     return { headers: [], rows: [] };
   }
 }
@@ -64,18 +65,7 @@ function renderTemplate(body, vars) {
 }
 
 async function getActiveTemplate(sheets, _unused, category) {
-  try {
-    const spreadsheetId = marketingSpreadsheetId();
-    const resp = await sheets.spreadsheets.values.get({ spreadsheetId, range: "Templates!A:H" });
-    const rows = resp.data.values || [];
-    if (rows.length < 2) return null;
-    const headers = rows[0].map(h => String(h || "").trim());
-    for (let i = 1; i < rows.length; i++) {
-      const t = toObj(headers, rows[i]);
-      if (t.category === category && norm(t.active) === "true" && norm(t.channel) === "sms" && t.body) return t;
-    }
-    return null;
-  } catch { return null; }
+  return getActiveSmsTemplate(sheets, marketingSpreadsheetId(), category);
 }
 
 // GET /api/marketing/overview
@@ -86,11 +76,7 @@ async function handleGetOverview(req, res) {
     const config = await getConfig();
     const hvThreshold = Number(config.high_value_threshold || "1000");
 
-    const mktId = marketingSpreadsheetId();
-    const [clientsData, reviewsData] = await Promise.all([
-      readTabRows(sheets, spreadsheetId, "Leads"),
-      readTabRows(sheets, mktId, "Reviews").catch(() => ({ headers: [], rows: [] })),
-    ]);
+    const clientsData = await readTabRows(sheets, spreadsheetId, "Leads", true);
 
     const { headers, rows } = clientsData;
     const statusIdx   = (headers.indexOf("status") >= 0 ? headers.indexOf("status") : headers.indexOf("status_code"));
@@ -249,8 +235,8 @@ async function handleGetSegments(req, res) {
 
     const mktId = marketingSpreadsheetId();
     const [clientsData, reviewsData] = await Promise.all([
-      readTabRows(sheets, spreadsheetId, "Leads"),
-      readTabRows(sheets, mktId, "Reviews").catch(() => ({ headers: [], rows: [] })),
+      readTabRows(sheets, spreadsheetId, "Leads", true),
+      readTabRows(sheets, mktId, "Reviews", true),
     ]);
 
     const { headers, rows } = clientsData;
@@ -379,7 +365,7 @@ async function handleGetFollowupQueue(req, res) {
     const sheets = await getSheetsClient();
     const spreadsheetId = process.env.CRM_SHEET_ID;
 
-    const { headers, rows } = await readTabRows(sheets, spreadsheetId, "Leads");
+    const { headers, rows } = await readTabRows(sheets, spreadsheetId, "Leads", true);
 
     const statusIdx  = headers.indexOf("status") >= 0 ? headers.indexOf("status") : headers.indexOf("status_code");
     const leadValues = prepareLeadData([headers, ...rows]);
