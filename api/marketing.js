@@ -1,7 +1,7 @@
 // api/marketing.js — Marketing Hub: Overview scoreboard, Segments, Follow-up queue
 // Reviews, Templates tabs → MARKETING_SHEET_ID
 const { getSheetsClient, colToLetter } = require("../lib/sheets");
-const { loadMarketingRecipient, serializeMarketingSend } = require("../lib/marketingCommunication");
+const { loadMarketingRecipient, serializeMarketingSend, selectMarketingRecipient, normalizeStatus, reviewEligibility } = require("../lib/marketingCommunication");
 const { sendSms } = require("../lib/staff");
 const { getConfig, setConfigKeys } = require("../lib/config");
 const { marketingSpreadsheetId } = require("../lib/marketingSheetClient");
@@ -93,7 +93,7 @@ async function handleGetOverview(req, res) {
     ]);
 
     const { headers, rows } = clientsData;
-    const statusIdx   = headers.indexOf("status_code");
+    const statusIdx   = (headers.indexOf("status") >= 0 ? headers.indexOf("status") : headers.indexOf("status_code"));
     const srcIdx      = headers.indexOf("lead_source");
     const invIdx      = headers.indexOf("invoiced_amount");
     const paidIdx     = headers.indexOf("paid_amount");
@@ -129,7 +129,7 @@ async function handleGetOverview(req, res) {
     for (const row of rows) {
       if (!row || !row.length || !String(row[0] || "").trim()) continue;
 
-      const status = norm(String(row[statusIdx] || ""));
+      const status = normalizeStatus(row[statusIdx]);
       const src    = String(row[srcIdx] || "").trim() || "Unknown";
       const inv    = Number(row[invIdx] || 0);
       const paid   = Number(row[paidIdx] || 0);
@@ -257,7 +257,9 @@ async function handleGetSegments(req, res) {
     ]);
 
     const { headers, rows } = clientsData;
-    const statusIdx  = headers.indexOf("status_code");
+    const leadValues = [headers, ...rows];
+    const reviewValues = [reviewsData.headers, ...reviewsData.rows];
+    const statusIdx  = (headers.indexOf("status") >= 0 ? headers.indexOf("status") : headers.indexOf("status_code"));
     const smsIdx     = headers.indexOf("sms_opt_in");
     const actIdx     = headers.indexOf("last_activity_at");
     const createdIdx = headers.indexOf("created_at");
@@ -287,7 +289,7 @@ async function handleGetSegments(req, res) {
     for (const row of rows) {
       if (!row || !row.length || !String(row[0] || "").trim()) continue;
       const phone = String(row[phoneIdx] || "").trim().replace(/\D/g, "");
-      const status = norm(String(row[statusIdx] || ""));
+      const status = normalizeStatus(row[statusIdx]);
       if (COMPLETE_STATUSES.includes(status) && phone) {
         phoneCompletions[phone] = (phoneCompletions[phone] || 0) + 1;
       }
@@ -302,7 +304,7 @@ async function handleGetSegments(req, res) {
       const name    = String(row[nameIdx] || "").trim() || "Unknown";
       const phone   = String(row[phoneIdx] || "").trim();
       const email   = String(row[emailIdx] || "").trim();
-      const status  = norm(String(row[statusIdx] || ""));
+      const status  = normalizeStatus(row[statusIdx]);
       const smsOpt  = String(row[smsIdx] || "").trim();
       const lastAct = String(row[actIdx] || row[createdIdx] || "").trim();
       const revStat = String(row[revStatIdx] || "").trim();
@@ -314,11 +316,12 @@ async function handleGetSegments(req, res) {
 
       const scoreIdx2 = headers.indexOf("lead_quality_score");
       const qScore2   = scoreIdx2 >= 0 ? String(row[scoreIdx2] || "").trim() : "";
+      const followup = selectMarketingRecipient(leadValues, leadId, "quote_followup");
+      const review = reviewEligibility(leadValues, reviewValues, leadId, "review_ask");
       const baseEntry = { lead_id: leadId, name, phone, email, status, last_activity: lastAct, value, lead_quality_score: qScore2 };
 
       // 1. Needs Review Ask — requires sms_opt_in + phone (same eligibility as review engine queue)
-      const hasSmsOptIn = smsOpt === "true" || smsOpt === "yes" || smsOpt === "1";
-      if (COMPLETE_STATUSES.includes(status) && hasSmsOptIn && phoneDigits && (!revStat || revStat === "none")) {
+      if (review.ok) {
         segments.needs_review_ask.push({ ...baseEntry, days_since_complete: daysSince(lastAct) });
       }
 
@@ -326,7 +329,7 @@ async function handleGetSegments(req, res) {
       if (STALE_QUOTE_STATUSES.includes(status)) {
         const days = daysSince(lastAct);
         if (days >= 2) {
-          segments.stale_quote.push({ ...baseEntry, days_stale: days });
+          segments.stale_quote.push({ ...baseEntry, days_stale: days, sms_eligible: followup.ok, sms_block_reason: followup.ok ? "" : followup.error });
         }
       }
 
@@ -352,7 +355,7 @@ async function handleGetSegments(req, res) {
       }
 
       // 6. No SMS Opt-in (completed but can't text)
-      if (COMPLETE_STATUSES.includes(status) && (!smsOpt || smsOpt === "no" || smsOpt === "false") && (!revStat || revStat === "none")) {
+      if (COMPLETE_STATUSES.includes(status) && review.status === 403 && (!revStat || revStat === "none")) {
         segments.no_sms_opt_in.push({ ...baseEntry });
       }
     }
@@ -381,7 +384,8 @@ async function handleGetFollowupQueue(req, res) {
 
     const { headers, rows } = await readTabRows(sheets, spreadsheetId, "Leads");
 
-    const statusIdx  = headers.indexOf("status");
+    const statusIdx  = headers.indexOf("status") >= 0 ? headers.indexOf("status") : headers.indexOf("status_code");
+    const leadValues = [headers, ...rows];
     const actIdx     = headers.indexOf("updated_at");
     const createdIdx = headers.indexOf("created_at");
     const nameIdx    = headers.indexOf("name");
@@ -391,13 +395,13 @@ async function handleGetFollowupQueue(req, res) {
     const lidIdx     = headers.indexOf("lead_id");
     const estIdx     = headers.indexOf("estimated_value");
     const quotedIdx  = headers.indexOf("quoted_price");
-    const jobIdx     = headers.indexOf("job_description");
+    const jobIdx     = headers.indexOf("job_type") >= 0 ? headers.indexOf("job_type") : headers.indexOf("job_description");
 
     const buckets = { "24h": [], "72h": [], "7d": [], "14d+": [] };
 
     for (const row of rows) {
       if (!row || !row.length || !String(row[0] || "").trim()) continue;
-      const status = norm(String(row[statusIdx] || ""));
+      const status = normalizeStatus(row[statusIdx]);
       if (!STALE_QUOTE_STATUSES.includes(status)) continue;
 
       const id     = String(row[idIdx] || "").trim();
@@ -412,7 +416,8 @@ async function handleGetFollowupQueue(req, res) {
 
       const scoreIdx = headers.indexOf("lead_quality_score");
       const qScore   = scoreIdx >= 0 ? String(row[scoreIdx] || "").trim() : "";
-      const entry = { lead_id: leadId, name, phone, email, status, job_type: job, days_stale: days, estimated_value: est, last_activity: lastAct, lead_quality_score: qScore };
+      const eligibility = selectMarketingRecipient(leadValues, leadId, "quote_followup");
+      const entry = { sms_eligible: eligibility.ok, sms_block_reason: eligibility.ok ? "" : eligibility.error, lead_id: leadId, name, phone, email, status, job_type: job, days_stale: days, estimated_value: est, last_activity: lastAct, lead_quality_score: qScore };
 
       if (days < 3)        buckets["24h"].push(entry);
       else if (days < 7)   buckets["72h"].push(entry);
