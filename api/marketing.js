@@ -430,6 +430,7 @@ async function handleGetFollowupQueue(req, res) {
 
 // POST /api/marketing/followup/send — fire template SMS for stale quote
 async function handleSendFollowup(req, res) {
+  let accepted = false;
   try {
     const body = await readBody(req);
     const { lead_id } = body;
@@ -454,39 +455,26 @@ async function handleSendFollowup(req, res) {
     const smsSent = await sendSms(recipient.phone, smsBody);
     if (!smsSent) return json(res, 502, { ok: false, sms_sent: false, error: "SMS provider did not confirm acceptance; no contact status updated" });
 
+    accepted = true;
     // Log the follow-up touch on the client: update last_activity_at and last_followup_at
     const now = new Date().toISOString();
-    const { headers, rows } = await readTabRows(sheets, spreadsheetId, "Leads");
-    const lidIdx2     = headers.indexOf("lead_id");
-    const idIdx2      = headers.indexOf("id");
-    const actIdx2     = headers.indexOf("last_activity_at");
-    const followupIdx = headers.indexOf("last_followup_at");
-    for (let i = 0; i < rows.length; i++) {
-      const rowId   = String(rows[i][idIdx2] || "").trim();
-      const rowLid  = String(rows[i][lidIdx2] || "").trim();
-      if (rowId === recipient.lead.id || (rowLid && rowLid === recipient.lead.id)) {
-        const colLetter = colToLetter;
-        const updateOps = [];
-        if (actIdx2 >= 0) {
-          updateOps.push({ range: `Leads!${colLetter(actIdx2)}${i + 2}`, values: [[now]] });
-        }
-        if (followupIdx >= 0) {
-          updateOps.push({ range: `Leads!${colLetter(followupIdx)}${i + 2}`, values: [[now]] });
-        }
-        for (const op of updateOps) {
-          await sheets.spreadsheets.values.update({
-            spreadsheetId, range: op.range,
-            valueInputOption: "RAW",
-            requestBody: { values: op.values },
-          });
-        }
-        break;
-      }
-    }
+    const resp = await sheets.spreadsheets.values.get({ spreadsheetId, range: "Leads!A:ZZ" });
+    const values = resp.data.values || [];
+    const headers = (values[0] || []).map(h => String(h || "").trim());
+    const idIndex = headers.indexOf("id");
+    const followupIndex = headers.indexOf("last_followup_at");
+    const activityIndex = headers.indexOf("last_activity_at");
+    const matchedRows = values.slice(1).map((row, i) => ({ row, number: i + 2 }))
+      .filter(entry => idIndex >= 0 && String(entry.row[idIndex] || "").trim() === recipient.lead.id);
+    if (matchedRows.length !== 1 || followupIndex < 0) throw new Error("Cannot record follow-up against the stored lead");
+    const number = matchedRows[0].number;
+    const data = [{ range: `Leads!${colToLetter(followupIndex)}${number}`, values: [[now]] }];
+    if (activityIndex >= 0) data.push({ range: `Leads!${colToLetter(activityIndex)}${number}`, values: [[now]] });
+    await sheets.spreadsheets.values.batchUpdate({ spreadsheetId, requestBody: { valueInputOption: "RAW", data } });
 
     json(res, 200, { ok: true, sms_sent: smsSent, message_body: smsBody });
   } catch (err) {
-    json(res, 500, { ok: false, error: err.message });
+    json(res, 500, { ok: false, sms_sent: accepted, error: accepted ? "Provider accepted SMS but recording failed; do not resend until reconciled" : "Unable to process marketing SMS" });
   }
 }
 
